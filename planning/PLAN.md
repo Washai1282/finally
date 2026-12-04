@@ -454,3 +454,66 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+---
+
+## 13. Review Notes: Questions, Clarifications & Simplifications
+
+Open items from a documentation review. Each has a suggested resolution; once decided, fold the answer into the relevant section above and delete the item.
+
+### Conflicts to Fix Before Building
+
+1. **`backend/db/` collides with the `/app/db` volume (§4, §11).** If `backend/` is copied into `/app`, then `backend/db/` (schema and seed code) lands at `/app/db`, where the volume mounts. A fresh named volume copies the code in once; after that, rebuilds keep running the stale copy. *Suggestion:* move schema and seed code elsewhere (e.g. `backend/app/database/`) and keep `/app/db` for data only.
+2. **Named volume or bind mount? (§4, §11).** The example uses the named volume `finally-data`, but the text says the project's `db/` directory maps to `/app/db`. With a named volume, nothing appears in `./db`. *Suggestion:* pick the bind mount (`-v "$(pwd)/db:/app/db"`) so students can inspect the database, or keep the named volume and drop top-level `db/`.
+3. **Trade errors cannot reach the LLM in the same reply (§9).** Trades execute after the single LLM call has returned, so the model cannot comment on a failure. *Suggestion:* no second call. Return a per-action `status` and `error` in the response, show them inline, and include them in the history sent with the next message.
+4. **`user_id` on all tables (§7).** `users_profile` has `id` and no `user_id`. Say it is the exception.
+5. **Canvas charts (§10).** Recharts renders SVG, not canvas. *Suggestion:* name one library. Lightweight Charts covers the price and P&L charts but has no treemap, so the heatmap needs a second library or a hand-written layout.
+
+### Repository Gaps
+
+6. `.gitignore` is the Python template. It ignores any directory named `lib/` or `build/` (so a Next.js `frontend/src/lib/` would silently go uncommitted), and does not ignore `node_modules/`, `.next/`, `out/` or `db/finally.db`.
+7. §4, §5 and §9 refer to `.env`, and §4 says `.env.example` is committed, but neither file is in the project root at the time of review.
+8. `OPENROUTER_API_KEY` is marked required, but should not be needed when `LLM_MOCK=true`. What happens without a key: refuse to start, or run with chat disabled? *Suggestion:* run, and have `/api/chat` return a clear error. Start scripts should also cope with a missing `.env`, since `docker run --env-file` fails without it.
+
+### Questions: Market Data
+
+9. **Daily change %:** relative to what? No previous close or opening price is defined. *Suggestion:* the simulator uses the seed price as the day's open, Massive uses previous close, and the SSE event carries it.
+10. **Unknown tickers:** what happens when a user or the LLM adds `PYPL` or `ZZZZ`? Define ticker format, normalization (uppercase), the simulator's default seed price and volatility, and whether invalid symbols are rejected.
+11. **Held but not watched:** if a ticker with an open position is removed from the watchlist, its price must keep updating. *Suggestion:* tracked tickers = watchlist ∪ positions. §6 should say this.
+12. **Trading unwatched tickers:** can the trade bar buy a ticker that has no cached price? *Suggestion:* add it to the watchlist automatically, and reject the trade if no price is available yet.
+13. **Massive:** confirm that the free tier offers a suitable real-time or multi-ticker endpoint, and name the endpoint. 5 calls/min only works if all tickers fit in one request. Also define behavior outside market hours and on API errors or rate limits.
+14. **Charts after reload:** sparklines and the main chart start empty on every refresh. If that is not wanted, keep a short rolling history per ticker in the price cache and expose it through one endpoint.
+
+### Questions: Portfolio & API
+
+15. Request and response shapes are not specified. Since frontend and backend are built by different agents, add example JSON for each endpoint and for the SSE event, including the event name and whether one event holds one ticker or all of them.
+16. Define trade validation: quantity > 0, maximum decimal places, a float tolerance for "sell all", deletion of the position row at zero, and error status codes.
+17. Cash, position and trade rows should be updated in one transaction, because manual trades and chat trades can run concurrently.
+18. Define "% change" in the positions table (against average cost?) and "unrealized P&L" totals. Is realized P&L shown anywhere?
+19. `portfolio_snapshots` grows by about 2,880 rows a day. Should `/api/portfolio/history` limit or downsample? What does the P&L chart show before the first snapshot? *Suggestion:* record one at database initialization and cap the response.
+20. Is there a way to reset to $10,000 and the default watchlist? If not, document deleting the database as the method.
+
+### Questions: Chat
+
+21. How much history is sent to the LLM? *Suggestion:* the last 20 messages.
+22. There is no endpoint to load chat history, so the panel empties on reload while the model still remembers. Add `GET /api/chat/history`, or state that this is acceptable.
+23. Define failure behavior for timeouts, provider errors and malformed JSON: status code, what the user sees, and whether anything is stored.
+24. Structured Outputs in strict mode may require every field to be present. *Suggestion:* make `trades` and `watchlist_changes` always present, empty when unused. Verify against the cerebras skill and model.
+25. Mock mode needs a defined contract so E2E tests can be written independently, e.g. a message containing "buy 5 AAPL" returns that trade, and anything else returns a fixed message with no actions.
+
+### Testing & Operations
+
+26. How is the SSE disconnect simulated in Playwright? Closing an established stream is not trivial. Name the method, and define the dot colors. `EventSource` stays in `CONNECTING` while it retries after a network drop and reaches `CLOSED` only on a fatal error or `close()`, so red may need a rule such as "no connection for 10 seconds".
+27. E2E tests need a fresh database per run. State that `docker-compose.test.yml` uses no persistent volume.
+28. "A browser opens" (§2) conflicts with "optionally opens the browser" (§11) and with plain `docker run`. Align the wording.
+
+### Simplification Opportunities
+
+- **Drop `user_id`** and the UUID keys where a natural key exists (`ticker` for watchlist and positions). Multi-user is not a goal. If kept for teaching reasons, say so.
+- **Drop `users_profile.id`** and treat it as a single-row account table.
+- **Snapshot only after trades and while a client is connected:** this limits table growth without adding pruning or aggregation, at the cost of gaps in the P&L chart.
+- **One set of start/stop instructions:** `docker compose up --build` works on macOS, Linux and Windows, so making `docker-compose.yml` the standard way to run the app could replace all four scripts.
+- **Defer Massive** until the core app works. The shared interface keeps the door open.
+- **Remove the Terraform stretch goal** from this plan.
+- **One charting library** where possible. Recharts alone covers sparklines, line charts and a treemap, at some cost in performance.
+- **Build order is missing.** Suggest milestones (market data and SSE → portfolio and trading → UI → chat → Docker and E2E) with a clear interface contract between agents at each step.
